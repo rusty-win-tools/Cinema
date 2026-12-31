@@ -3,11 +3,13 @@ use std::io::Write;
 use tempfile::{Builder, TempPath};
 use windows::{
     Media::{
+        Devices::{AudioDeviceRole, MediaDevice},
         Editing::{BackgroundAudioTrack, MediaClip, MediaComposition, MediaTrimmingPreference},
         MediaProperties::{MediaEncodingProfile, VideoEncodingQuality},
         Transcoding::TranscodeFailureReason,
     },
     UI::Color,
+    Win32::Foundation::{ERROR_NOT_FOUND, ERROR_SERVICE_NOT_ACTIVE},
 };
 
 const MUTED: Sound = Sound {
@@ -67,6 +69,31 @@ fn scene(movie: &Path, audio: &Path) -> Result<()> {
     Ok(())
 }
 
+fn seekable_audio() -> Result<(TempPath, [u32; 2])> {
+    let mut path = silence()?;
+    let mut video = [0, 0];
+    runtime(|| {
+        let unavailable = [
+            ERROR_NOT_FOUND.to_hresult(),
+            ERROR_SERVICE_NOT_ACTIVE.to_hresult(),
+        ];
+        let has_output = match MediaDevice::GetDefaultAudioRenderId(AudioDeviceRole::Default) {
+            Ok(id) => !id.is_empty(),
+            Err(error) if unavailable.contains(&error.code()) => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !has_output {
+            // Without an audio sink, Media Foundation needs a video track to drive the clock.
+            let movie = generated(".mp4")?;
+            scene(&movie, &path)?;
+            path = movie;
+            video = [320, 180];
+        }
+        Ok(())
+    })?;
+    Ok((path, video))
+}
+
 fn wait(player: &Player, mut ready: impl FnMut(Clock, Color32) -> bool) -> Result<Clock> {
     let start = Instant::now();
     let (mut clock, mut pixel) = (Clock::default(), Color32::BLACK);
@@ -93,12 +120,12 @@ fn wait(player: &Player, mut ready: impl FnMut(Clock, Color32) -> bool) -> Resul
 
 #[test]
 fn audio_opens_paused_and_seeks_on_its_native_clock() -> Result<()> {
-    let audio = silence()?;
+    let (audio, video) = seekable_audio()?;
     let mut player = Player::default();
     player.open(&UiContext::default(), &audio, 1250, false, MUTED)?;
     let clock = wait(&player, |clock, _| clock.position.abs_diff(1250) < 100)?;
     assert!(clock.can_seek && !clock.playing);
-    assert_eq!(clock.video, [0, 0]);
+    assert_eq!(clock.video, video);
     assert!(clock.duration.abs_diff(4000) < 100);
     player.send(Command::Seek(500));
     wait(&player, |c, _| c.position.abs_diff(500) < 100)?;
@@ -109,7 +136,7 @@ fn audio_opens_paused_and_seeks_on_its_native_clock() -> Result<()> {
 fn a_bad_source_reports_failure_and_does_not_poison_the_next_stream() -> Result<()> {
     let bad = generated(".mp4")?;
     std::fs::write(&bad, b"Invalid generated media")?;
-    let audio = silence()?;
+    let (audio, _) = seekable_audio()?;
     let mut player = Player::default();
     let ctx = UiContext::default();
     player.open(&ctx, &bad, 0, false, MUTED)?;

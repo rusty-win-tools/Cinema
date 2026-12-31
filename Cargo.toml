@@ -23,7 +23,7 @@ windows = { version = "0.62", features = [
 [dev-dependencies]
 tempfile = "3"
 windows = { version = "0.62", features = [
-    "Media_Editing", "Media_MediaProperties", "Media_Transcoding", "UI",
+    "Media_Devices", "Media_Editing", "Media_MediaProperties", "Media_Transcoding", "UI",
 ] }
 
 [build-dependencies]
