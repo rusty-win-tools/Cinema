@@ -16,7 +16,8 @@ namespace RustyPreview;
 
 public sealed partial class MainWindow
 {
-    private sealed record CinemaQueueItem(int Index, string Title);
+    private sealed record CinemaQueueItem(int Index, string Path, long Position, long Duration);
+    private sealed record CinemaPlaylist(string Name, int Count);
 
     private static string CinemaTime(long ms)
     {
@@ -24,17 +25,34 @@ public sealed partial class MainWindow
         return $"{(int)span.TotalHours:00}:{span:mm\\:ss}";
     }
 
-    private static string PlaybackLabel(JsonElement detail)
+    private static CinemaQueueItem MediaEntry(int index, string path, JsonElement detail) =>
+        new(index, path, detail.GetProperty("position").GetInt64(), detail.GetProperty("duration").GetInt64());
+
+    private static Grid PlaybackRow(CinemaQueueItem? item, bool history = false)
     {
-        long duration = detail.GetProperty("duration").GetInt64(), position = detail.GetProperty("position").GetInt64();
-        if (duration == 0) return "";
-        string resume = position > 0 ? $"Resume {CinemaTime(position)} / " : "";
-        return $"   ·   {resume}{CinemaTime(duration)}";
+        var name = item == null ? "Media" : (history ? "" : $"{item.Index + 1:00}   ") + Path.GetFileName(item.Path);
+        string resume = item == null ? "Resume" : item.Position > 0 ? CinemaTime(item.Position) : "–";
+        string length = item == null ? "Duration" : item.Duration > 0 ? CinemaTime(item.Duration) : "–";
+        var line = RustyUi.Cells((RustyUi.Cell(name, muted: item == null), 2.35),
+            (RustyUi.Cell(resume, true, item == null), 1.1), (RustyUi.Cell(length, true, item == null), 1.1));
+        if (item != null)
+        {
+            ToolTipService.SetToolTip(line, item.Path);
+            AutomationProperties.SetName(line, $"{item.Path}, resume {resume}, duration {length}");
+        }
+        return line;
     }
 
-    private sealed record CaptionCue(long Start, long End, string Text)
+    private sealed record CaptionCue(long Start, long End, string Text);
+
+    private static Grid CueLine(CaptionCue? cue)
     {
-        public string Title => $"{CinemaTime(Start)}.{Start % 1000:000}   {Text.Replace('\n', ' ')}";
+        var stamp = cue == null ? "Start" : $"{CinemaTime(cue.Start)}.{cue.Start % 1000:000}";
+        var body = RustyUi.Cell(cue?.Text ?? "Caption", muted: cue == null);
+        body.TextWrapping = TextWrapping.Wrap;
+        body.MaxLines = 3;
+        if (cue != null) ToolTipService.SetToolTip(body, cue.Text);
+        return RustyUi.Cells((RustyUi.Cell(stamp, true, cue == null), 1), (body, 2.1));
     }
 
     private readonly DispatcherTimer playbackTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
@@ -64,29 +82,41 @@ public sealed partial class MainWindow
         cinemaSource = null;
     }
 
-    private static StackPanel Strip(params UIElement[] elements)
+    private static TextBlock CinemaNote(string text)
     {
-        var strip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var element in elements) strip.Children.Add(element);
-        return strip;
+        var note = Caption(text);
+        note.TextWrapping = TextWrapping.Wrap;
+        note.TextTrimming = TextTrimming.None;
+        return note;
     }
 
-    private static ListView MediaList(string name)
+    private static ListView MediaList<T>(string name, Func<T, FrameworkElement> draw, Grid? headings = null)
     {
-        var list = new ListView { SelectionMode = ListViewSelectionMode.Single };
+        var list = new ListView { SelectionMode = ListViewSelectionMode.Single, ItemContainerStyle = StyleFor("ResultItem") };
         AutomationProperties.SetName(list, name);
+        if (headings != null)
+        {
+            var header = RustyUi.Inset(headings);
+            header.Padding = new Thickness(12, 5, 14, 5);
+            list.Header = header;
+        }
+        // Build cells only for realized rows; selections and cue jumps retain the original data objects.
+        list.ContainerContentChanging += (_, args) =>
+        {
+            if (args.InRecycleQueue || args.Item is not T entry) return;
+            args.ItemContainer.Content = draw(entry);
+            args.Handled = true;
+        };
         return list;
     }
 
-    private static Grid WithFooter(FrameworkElement body, FrameworkElement footer)
+    private static ScrollViewer CinemaWorkspace(FrameworkElement main, FrameworkElement side,
+        double breakpoint = 800, double weight = 1)
     {
-        var layout = new Grid { RowSpacing = 12 };
-        layout.RowDefinitions.Add(new RowDefinition());
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetRow(footer, 1);
-        layout.Children.Add(body);
-        layout.Children.Add(footer);
-        return layout;
+        main.VerticalAlignment = side.VerticalAlignment = VerticalAlignment.Top;
+        var panels = RustyUi.Pair(main, side, breakpoint, weight);
+        panels.Padding = new Thickness(0, 0, 6, 2);
+        return new ScrollViewer { Content = panels, HorizontalScrollMode = ScrollMode.Disabled };
     }
 
     private void BuildPages()
@@ -97,11 +127,9 @@ public sealed partial class MainWindow
         var title = Heading("No media selected");
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         var description = Caption("Open a video or audio file, or start a saved playlist.");
-        var welcome = new TextBlock
+        var welcome = new Border
         {
-            Text = "Open local media to start watching", FontSize = 19,
-            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center
         };
         var subtitles = new TextBlock
         {
@@ -117,17 +145,31 @@ public sealed partial class MainWindow
         };
         var surface = new Grid
         {
-            Background = new SolidColorBrush(Microsoft.UI.Colors.Black), CornerRadius = new CornerRadius(10),
+            CornerRadius = new CornerRadius(10),
             Children = { screen, welcome, overlay }
         };
+        void Welcome(string? action = null)
+        {
+            screen.Visibility = Visibility.Collapsed;
+            overlay.Visibility = Visibility.Collapsed;
+            surface.Background = null;
+            welcome.Child = action == null
+                ? RustyUi.Empty("\uE714", "Drop media here", "Open local video or audio (Ctrl+O), or play a saved playlist from Library.")
+                : RustyUi.Empty("\uE768", action, "Press Space or choose Play on the playback bar.");
+            welcome.Visibility = Visibility.Visible;
+        }
+        Welcome();
         var playingPage = new Grid { Children = { surface } };
         var present = CinemaPresentation(playingPage, surface, overlay);
         var editor = CaptionWorkshop();
-        var queue = MediaList("Queued media");
-        queue.DisplayMemberPath = nameof(CinemaQueueItem.Title);
+        var queue = MediaList<CinemaQueueItem>("Queued media", item => PlaybackRow(item), PlaybackRow(null));
+        queue.MaxHeight = 360;
+        var queueBody = new Grid();
+        var queueEmpty = RustyUi.Empty("\uE8FD", "No media in the queue", "Drop files here or choose Add files (Ctrl+Shift+O).");
+        var noMatches = RustyUi.Empty("\uE721", "No matching files", "Edit the filter to see more of the queue.");
         var queueFilter = new TextBox { PlaceholderText = "Filter files   ·   Ctrl+F" };
         AutomationProperties.SetName(queueFilter, "Filter the play queue");
-        var queueInfo = Caption("The queue is empty.");
+        var queueInfo = CinemaNote("");
         var queuePath = new TextBlock { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
         var libraryWarning = Caption("Library unreadable. Queue, playlists, history and settings are for this session only.");
         libraryWarning.Visibility = Visibility.Collapsed;
@@ -140,8 +182,8 @@ public sealed partial class MainWindow
         double[] rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
         var speed = new ComboBox { ItemsSource = rates.Select(n => $"{n}×").ToArray(), SelectedIndex = 2 };
         AutomationProperties.SetName(speed, "Playback speed");
-        var remember = new CheckBox { Content = "Resume manually opened media from saved positions" };
-        var pair = new CheckBox { Content = "Find matching subtitles beside media when playback opens" };
+        var remember = new CheckBox { Content = new TextBlock { Text = "Resume manually opened media from saved positions", TextWrapping = TextWrapping.Wrap } };
+        var pair = new CheckBox { Content = new TextBlock { Text = "Find matching subtitles beside media when playback opens", TextWrapping = TextWrapping.Wrap } };
         var skip = CinemaNumber("Skip (seconds)", 1, 60);
         var fontSize = CinemaNumber("Text size", 14, 52);
         var opacity = CinemaNumber("Background (%)", 0, 100);
@@ -153,29 +195,41 @@ public sealed partial class MainWindow
         var styleBackground = new Border { Child = styleSample, Padding = new Thickness(8) };
         var outputName = new TextBox { Header = "New SRT name", MaxLength = 240 };
         var showCaptions = new CheckBox { Content = "Captions", IsChecked = true };
-        var playlists = MediaList("Saved playlists");
-        playlists.MaxHeight = 190;
-        var listFiles = MediaList("Files in this playlist");
-        listFiles.MaxHeight = 200;
-        var rename = new TextBox { Header = "Playlist name", Width = 232, MaxLength = 128 };
-        var playlistName = new TextBox { PlaceholderText = "New playlist name", Width = 232, MaxLength = 128 };
+        var playlists = MediaList<CinemaPlaylist>("Saved playlists", playlist =>
+            RustyUi.Cells((RustyUi.Cell(playlist.Name), 3), (RustyUi.Cell($"{playlist.Count:N0}", true), 1)),
+            RustyUi.Cells((RustyUi.Cell("Playlist", muted: true), 3), (RustyUi.Cell("Files", true, true), 1)));
+        playlists.MaxHeight = 230;
+        var listsEmpty = RustyUi.Empty("\uE8FD", "No playlists", "Save the play queue with a name to reuse it here.");
+        var playlistTools = new StackPanel { Spacing = 10, Visibility = Visibility.Collapsed };
+        var listFiles = MediaList<string>("Files in this playlist", CinemaNote);
+        listFiles.MaxHeight = 220;
+        var rename = new TextBox { Header = "Playlist name", MaxLength = 128 };
+        var playlistName = new TextBox { PlaceholderText = "New playlist name", MaxLength = 128 };
         AutomationProperties.SetName(playlistName, "New playlist name");
-        var recent = MediaList("Playback history");
-        recent.MaxHeight = 190;
-        var trackChoice = new ComboBox { Header = "Attached subtitle tracks", MinWidth = 280, MaxWidth = 480 };
+        var recent = MediaList<CinemaQueueItem>("Playback history", item =>
+            new StackPanel { Spacing = 3, Margin = new Thickness(0, 5, 0, 5), Children =
+            {
+                PlaybackRow(item, true), CinemaNote(item.Path)
+            } }, PlaybackRow(null));
+        recent.MaxHeight = 360;
+        var recentEmpty = RustyUi.Empty("\uE81C", "No recent media", "Play a file to see its history and saved position here.");
+        var recentActions = RustyUi.Toolbar();
+        var trackChoice = new ComboBox { Header = "Attached subtitle tracks", HorizontalAlignment = HorizontalAlignment.Stretch };
         var delay = new NumberBox
         {
             Header = "Delay in ms (+ later)", Value = 0, Minimum = -600000, Maximum = 600000,
-            SmallChange = 100, Width = 180, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact
+            SmallChange = 100, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact
         };
         var trackStatus = Caption("Attach an SRT or VTT file to the current item.");
         trackStatus.TextWrapping = TextWrapping.Wrap;
         var search = new TextBox { PlaceholderText = "Find caption text" };
         AutomationProperties.SetName(search, "Search subtitle cues");
-        var cues = MediaList("Select a caption and jump to it");
-        cues.DisplayMemberPath = nameof(CaptionCue.Title);
+        var cues = MediaList<CaptionCue>("Select a caption and jump to it", CueLine, CueLine(null));
+        var noCues = RustyUi.Empty("\uE7F0", "No captions to show", "Attach an SRT or VTT file to browse its cues.");
+        var cuesNotFound = CinemaNote("No matching captions. Try a shorter phrase.");
+        foreach (var state in new[] { noMatches, listsEmpty, recentEmpty, noCues }) state.Style = StyleFor("Inset");
         cues.IsItemClickEnabled = true;
-        cues.MaxHeight = 280;
+        cues.MaxHeight = 364;
         string[] sources = [];
         CinemaQueueItem[] queueItems = [];
         CaptionCue[] timeline = [];
@@ -199,9 +253,12 @@ public sealed partial class MainWindow
                 words.All(word => Path.GetFileName(sources[item.Index]).Contains(word, StringComparison.CurrentCultureIgnoreCase))).ToArray();
             queue.ItemsSource = visible;
             queue.SelectedIndex = Array.FindIndex(visible, row => row.Index == selected);
-            queueInfo.Text = sources.Length == 0 ? "Add local files to begin." : visible.Length == 0 ?
-                "No matching files. Clear the filter to see the full queue." :
-                $"{visible.Length} of {sources.Length} queued · Current: {Path.GetFileName(current)}";
+            queue.Visibility = queueInfo.Visibility = ShowIf(visible.Length > 0);
+            queueBody.Visibility = ShowIf(sources.Length > 0);
+            queueEmpty.Visibility = ShowIf(sources.Length == 0);
+            noMatches.Visibility = ShowIf(sources.Length > 0 && visible.Length == 0);
+            queueInfo.Text = $"{visible.Length} of {sources.Length} queued" +
+                (current == null ? "" : $" · Current: {Path.GetFileName(current)}");
         }
         queueFilter.TextChanged += (_, _) =>
         {
@@ -211,8 +268,11 @@ public sealed partial class MainWindow
         void LoadRecent(JsonElement state)
         {
             var details = state.GetProperty("recentDetails");
-            recent.ItemsSource = state.GetProperty("recent").EnumerateArray()
-                .Select((entry, i) => $"{entry.GetString()}{PlaybackLabel(details[i])}").ToArray();
+            var history = state.GetProperty("recent").EnumerateArray()
+                .Select((entry, i) => MediaEntry(i, entry.GetString() ?? "", details[i])).ToArray();
+            recent.ItemsSource = history;
+            recent.Visibility = recentActions.Visibility = ShowIf(history.Length > 0);
+            recentEmpty.Visibility = ShowIf(history.Length == 0);
         }
 
         object Sound() => new
@@ -262,8 +322,12 @@ public sealed partial class MainWindow
         void FilterCues()
         {
             var query = search.Text.Trim();
-            cues.ItemsSource = query.Length == 0 ? timeline : timeline.Where(c =>
+            var matches = query.Length == 0 ? timeline : timeline.Where(c =>
                 c.Text.Contains(query, StringComparison.CurrentCultureIgnoreCase)).ToArray();
+            cues.ItemsSource = matches;
+            cues.Visibility = ShowIf(matches.Length > 0);
+            noCues.Visibility = ShowIf(timeline.Length == 0);
+            cuesNotFound.Visibility = ShowIf(timeline.Length > 0 && matches.Length == 0);
         }
         search.TextChanged += (_, _) => FilterCues();
 
@@ -299,6 +363,9 @@ public sealed partial class MainWindow
                 await CallAsync(new { op = "checkpoint", path = cinemaPath, position, duration, sound = Sound() });
         }
         var timelineBar = CinemaTimeline(CheckpointAsync);
+        var toggle = new Button { Content = "Play", Style = StyleFor("AccentButtonStyle"), MinWidth = 72 };
+        toggle.Click += async (_, _) => await GuardAsync(ToggleAsync);
+        ToolTipService.SetToolTip(toggle, "Play or pause (Space)");
         skipBack.Click += async (_, _) => await GuardAsync(() => SeekAsync(-skipSeconds));
         skipForward.Click += async (_, _) => await GuardAsync(() => SeekAsync(skipSeconds));
         CanClosePreviewAsync = async () =>
@@ -313,6 +380,8 @@ public sealed partial class MainWindow
         {
             timelineBar.Refresh();
             DrawCaptions();
+            string command = cinemaPlayer?.PlaybackSession.PlaybackState == MediaPlaybackState.Playing ? "Pause" : "Play";
+            if (!Equals(toggle.Content, command)) toggle.Content = command;
             if (++clockTicks % 50 == 0 && !busy && cinemaPlayer?.PlaybackSession.PlaybackState == MediaPlaybackState.Playing)
                 await GuardAsync(CheckpointAsync);
         };
@@ -323,6 +392,8 @@ public sealed partial class MainWindow
             if (cinemaClosed) return;
             ReleasePlayback();
             welcome.Visibility = Visibility.Collapsed;
+            surface.Background = new SolidColorBrush(Microsoft.UI.Colors.Black);
+            screen.Visibility = Visibility.Visible;
             description.Text = "Opening media…";
             var player = new MediaPlayer { AutoPlay = false, Volume = initialVolume, IsMuted = initialMuted };
             cinemaPlayer = player;
@@ -355,6 +426,8 @@ public sealed partial class MainWindow
                     present(AppWindowPresenterKind.Default);
                     playbackTimer.Stop();
                     ReleasePlayback();
+                    toggle.Content = "Play";
+                    Welcome("Playback unavailable");
                     timelineBar.Refresh();
                     Notify($"Cannot play this media. {message}", InfoBarSeverity.Error);
                 });
@@ -425,17 +498,23 @@ public sealed partial class MainWindow
                 int oldCount = sources.Length;
                 sources = state.GetProperty("queue").Deserialize<string[]>() ?? [];
                 var details = state.GetProperty("queueDetails");
-                queueItems = sources.Select((path, i) => new CinemaQueueItem(i,
-                    $"{i + 1:00}    {Path.GetFileName(path)}{PlaybackLabel(details[i])}")).ToArray();
+                queueItems = sources.Select((path, i) => MediaEntry(i, path, details[i])).ToArray();
                 if (oldCount < sources.Length) queueFilter.Text = "";
                 FilterQueue(current == null ? -1 : state.GetProperty("selected").GetInt32());
                 title.Text = current == null ? "No media selected" : Path.GetFileName(current);
+                ToolTipService.SetToolTip(title, current);
+                ToolTipService.SetToolTip(description, current);
                 repeat.SelectedIndex = state.GetProperty("repeat").GetString() switch { "All" => 1, "One" => 2, _ => 0 };
                 LoadSettings(state.GetProperty("settings"), !initialized || settingsChanged);
                 activePlaylist = null;
+                playlistTools.Visibility = Visibility.Collapsed;
                 listFiles.ItemsSource = null;
-                playlists.ItemsSource = state.GetProperty("lists").EnumerateArray()
-                    .Select(list => $"{list.GetProperty("name")}    ·    {list.GetProperty("count")} items").ToArray();
+                var names = state.GetProperty("lists").EnumerateArray()
+                    .Select(list => new CinemaPlaylist(list.GetProperty("name").ToString(), list.GetProperty("count").GetInt32())).ToArray();
+                playlists.ItemsSource = names;
+                playlists.Visibility = ShowIf(names.Length > 0);
+                listsEmpty.Visibility = ShowIf(names.Length == 0);
+                rename.Text = "";
                 LoadRecent(state);
                 var tracks = state.GetProperty("tracks");
                 var linked = tracks.GetProperty("files").EnumerateArray().ToArray();
@@ -449,10 +528,9 @@ public sealed partial class MainWindow
                     playbackTimer.Stop();
                     ReleasePlayback();
                     timelineBar.Refresh();
-                    description.Text = current == null ? "Choose a video, soundtrack or saved playlist." :
-                        (resumePoint > 0 ? $"Resume at {CinemaTime(resumePoint)}   ·   " : "") + current;
-                    welcome.Text = current == null ? "Open local media to start watching" : "Select Play to resume";
-                    welcome.Visibility = Visibility.Visible;
+                    description.Text = current ?? "Choose a video, soundtrack or saved playlist.";
+                    toggle.Content = "Play";
+                    Welcome(current == null ? null : resumePoint > 0 ? $"Resume at {CinemaTime(resumePoint)}" : "Ready to play");
                 }
                 bool play = state.GetProperty("play").GetBoolean();
                 if (play && current != null)
@@ -666,10 +744,21 @@ public sealed partial class MainWindow
             if (cinemaPlayer != null || busy || args.OriginalSource is not TextBlock) return;
             await GuardAsync(ToggleAsync);
         };
-        var controls = CinemaStrip(
-            ActionButton("Previous", () => ChangeAsync(new { op = "previous" })), skipBack,
-            ActionButton("Play / pause", ToggleAsync, true), skipForward,
-            ActionButton("Stop", async () =>
+        Button Transport(string glyph, string action, Func<Task> run)
+        {
+            var button = IconButton(glyph, action);
+            button.Click += async (_, _) => await GuardAsync(run);
+            return button;
+        }
+        ToolTipService.SetToolTip(skipBack, "Skip back (Left)");
+        ToolTipService.SetToolTip(skipForward, "Skip forward (Right)");
+        ToolTipService.SetToolTip(speed, "Playback speed");
+        ToolTipService.SetToolTip(showCaptions, "Toggle captions (C)");
+        var controls = RustyUi.Toolbar(
+            Transport("\uE892", "Previous item (Ctrl+Left)", () => ChangeAsync(new { op = "previous" })), skipBack,
+            toggle, skipForward,
+            Transport("\uE893", "Next item (Ctrl+Right)", () => ChangeAsync(new { op = "next" })),
+            Transport("\uE71A", "Stop and rewind", async () =>
             {
                 if (busy) return;
                 await ChangeAsync(new { op = "stop" }, savePosition: false);
@@ -677,14 +766,16 @@ public sealed partial class MainWindow
                 ReleasePlayback();
                 timelineBar.Refresh();
                 DrawCaptions();
-                welcome.Text = current == null ? "Open local media to start watching" : "Select Play to start";
-                welcome.Visibility = Visibility.Visible;
-            }),
-            ActionButton("Next", () => ChangeAsync(new { op = "next" })), speed, repeat, showCaptions,
-            ActionButton("PiP", () => ModeAsync(AppWindowPresenterKind.CompactOverlay)),
-            ActionButton("Fullscreen", () => ModeAsync(AppWindowPresenterKind.FullScreen)));
+                toggle.Content = "Play";
+                Welcome(current == null ? null : "Ready to play");
+            }), speed, repeat, showCaptions,
+            Transport("\uEE49", "Picture-in-picture (P)", () => ModeAsync(AppWindowPresenterKind.CompactOverlay)),
+            Transport("\uE740", "Fullscreen (F11)", () => ModeAsync(AppWindowPresenterKind.FullScreen)));
         description.TextTrimming = TextTrimming.CharacterEllipsis;
-        var footer = Card(new StackPanel { Spacing = 6, Children = { libraryWarning, title, description, timelineBar.Bar, controls } });
+        description.VerticalAlignment = VerticalAlignment.Center;
+        var nowPlaying = RustyUi.Cells((title, 1), (description, 1.45));
+        var footer = Card(new StackPanel { Spacing = 5, Children = { libraryWarning, nowPlaying, timelineBar.Bar, controls } });
+        footer.Padding = new Thickness(14, 9, 14, 10);
         footer.Margin = new Thickness(0, 10, 0, 0);
         Grid.SetRow(footer, PageArea.RowDefinitions.Count);
         PageArea.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -693,35 +784,50 @@ public sealed partial class MainWindow
             () => initialized ? Task.CompletedTask : ChangeAsync(new { op = "library" }, false),
             ActionButton("Open files", () => PickAsync("open"), true));
 
-        var commands = CinemaStrip(Indexed("Play", "play", queue, true), Indexed("Play next", "next_up", queue), Indexed("Move up", "up", queue),
-            Indexed("Move down", "down", queue), Indexed("Remove", "remove", queue),
-            ActionButton("Shuffle", () => ChangeAsync(new { op = "shuffle" })),
-            ActionButton("Clear", async () =>
+        var queueActions = RustyUi.Toolbar(ActionButton("Shuffle", () => ChangeAsync(new { op = "shuffle" })),
+            ActionButton("Clear queue", async () =>
             {
                 if (await ConfirmAsync("Clear the queue?", "Playback will stop. No media files or playlists will be deleted.", "Clear"))
                     await ChangeAsync(new { op = "clear" });
             }));
-        var queueFooter = new StackPanel
+        var selection = Card(new StackPanel
         {
-            Spacing = 8, Children =
+            Spacing = 10, Children =
             {
-                queueInfo, queuePath, commands, Strip(playlistName, ActionButton("Save playlist", async () =>
+                Heading("Selected file"), queuePath,
+                RustyUi.Toolbar(Indexed("Play", "play", queue, true), Indexed("Play next", "next_up", queue),
+                    Indexed("Remove", "remove", queue)),
+                RustyUi.Toolbar(Indexed("Move up", "up", queue), Indexed("Move down", "down", queue))
+            }
+        });
+        selection.Visibility = Visibility.Collapsed;
+        var saveQueue = Card(new StackPanel
+        {
+            Spacing = 10, Children =
+            {
+                Heading("Queue order"), queueActions, playlistName, ActionButton("Save playlist", async () =>
                 {
                     await ChangeAsync(new { op = "save_list", name = playlistName.Text });
                     playlistName.Text = "";
                     Notify(readOnly ? "Playlist kept for this session only." : "Playlist saved.",
                         readOnly ? InfoBarSeverity.Warning : InfoBarSeverity.Success);
-                }))
+                })
             }
-        };
-        var queuePanel = new Grid { RowSpacing = 8, Children = { queueFilter, queue } };
-        queuePanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        queuePanel.RowDefinitions.Add(new RowDefinition());
-        Grid.SetRow(queue, 1);
-        AddPage("Play queue", "\uE8FD", WithFooter(Card(queuePanel), Card(queueFooter)),
+        });
+        var queuePanel = Card(new StackPanel
+        {
+            Spacing = 8, Children = { queueFilter, queueInfo, noMatches, queue }
+        });
+        var queuePage = CinemaWorkspace(queuePanel,
+            new StackPanel { Spacing = 12, Children = { selection, saveQueue } }, 760, 1.55);
+        queuePage.SizeChanged += (_, args) => queue.MaxHeight = Math.Clamp(args.NewSize.Height - 118, 200, 900);
+        queue.SelectionChanged += (_, _) => selection.Visibility = ShowIf(QueueIndex() >= 0);
+        queueBody.Children.Add(queuePage);
+        AddPage("Play queue", "\uE8FD", new Grid { Children = { queueEmpty, queueBody } },
             commands: ActionButton("Add files", () => PickAsync("add"), true));
         playlists.SelectionChanged += async (_, _) =>
         {
+            playlistTools.Visibility = Visibility.Collapsed;
             if (rendering || playlists.SelectedIndex < 0) return;
             var index = playlists.SelectedIndex;
             activePlaylist = null;
@@ -732,118 +838,106 @@ public sealed partial class MainWindow
                 rename.Text = info.GetProperty("name").GetString() ?? "";
                 listFiles.ItemsSource = info.GetProperty("files").Deserialize<string[]>();
                 activePlaylist = index;
+                playlistTools.Visibility = Visibility.Visible;
             });
         };
-        var library = new StackPanel
-        {
-            Spacing = 12, Children =
+        playlistTools.Children.Add(RustyUi.Toolbar(Indexed("Play", "load_list", playlists, true),
+            Indexed("Append to queue", "append_list", playlists), ActionButton("Delete playlist", async () =>
             {
-                Card(new StackPanel { Spacing = 10, Children =
-                {
-                    Heading("Saved playlists"), Caption("Save the queue by name to replay it later."), playlists,
-                    CinemaStrip(Indexed("Play", "load_list", playlists, true), Indexed("Append to queue", "append_list", playlists),
-                        ActionButton("Delete playlist", async () =>
-                        {
-                            if (playlists.SelectedIndex < 0) throw new InvalidOperationException("Select a playlist.");
-                            var index = playlists.SelectedIndex;
-                            if (await ConfirmAsync("Delete this playlist?", "Only the saved list will be removed, not its files.", "Delete"))
-                                await ChangeAsync(new { op = "delete_list", index });
-                        })),
-                    CinemaStrip(rename, ActionButton("Rename", async () =>
-                    {
-                        if (activePlaylist is not int index) throw new InvalidOperationException("Select a playlist.");
-                        await ChangeAsync(new { op = "rename_list", index, name = rename.Text });
-                    }), ActionButton("Replace with queue", async () =>
-                    {
-                        if (activePlaylist is not int index) throw new InvalidOperationException("Select a playlist.");
-                        if (await ConfirmAsync("Replace playlist contents?", $"The selected playlist will contain the current {sources.Length} queued items. Media files are unchanged.", "Replace"))
-                            await ChangeAsync(new { op = "update_list", index });
-                    })),
-                    new Expander { Header = "Show files", Content = listFiles, HorizontalAlignment = HorizontalAlignment.Stretch }
-                } }),
-                Card(new StackPanel { Spacing = 10, Children =
-                {
-                    Heading("Recent media"), Caption("Paths and resume points stay in this local preview profile."), recent,
-                    CinemaStrip(Indexed("Resume", "recent", recent), Indexed("Forget selected", "forget_one", recent), ActionButton("Clear history", async () =>
-                    {
-                        if (await ConfirmAsync("Clear history?", "Forget recent media and their resume positions.", "Forget"))
-                            await ChangeAsync(new { op = "forget" });
-                    }))
-                } })
-            }
-        };
-        AddPage("Library", "\uE8F1", new ScrollViewer { Content = library });
-        var captions = new StackPanel
+                if (playlists.SelectedIndex < 0) throw new InvalidOperationException("Select a playlist.");
+                var index = playlists.SelectedIndex;
+                if (await ConfirmAsync("Delete this playlist?", "Only the saved list will be removed, not its files.", "Delete"))
+                    await ChangeAsync(new { op = "delete_list", index });
+            })));
+        playlistTools.Children.Add(rename);
+        playlistTools.Children.Add(RustyUi.Toolbar(ActionButton("Rename", async () =>
         {
-            Spacing = 12, Children =
+            if (activePlaylist is not int index) throw new InvalidOperationException("Select a playlist.");
+            await ChangeAsync(new { op = "rename_list", index, name = rename.Text });
+        }), ActionButton("Replace with queue", async () =>
+        {
+            if (activePlaylist is not int index) throw new InvalidOperationException("Select a playlist.");
+            if (await ConfirmAsync("Replace playlist contents?", $"The selected playlist will contain the current {sources.Length} queued items. Media files are unchanged.", "Replace"))
+                await ChangeAsync(new { op = "update_list", index });
+        })));
+        playlistTools.Children.Add(new Expander { Header = "Show files", Content = listFiles, HorizontalAlignment = HorizontalAlignment.Stretch });
+        var playlistPanel = Card(new StackPanel { Spacing = 10, Children =
+        {
+            Heading("Saved playlists"), listsEmpty, playlists, playlistTools
+        } });
+        recentActions.Children.Add(Indexed("Resume", "recent", recent));
+        recentActions.Children.Add(Indexed("Forget selected", "forget_one", recent));
+        recentActions.Children.Add(ActionButton("Clear history", async () =>
+        {
+            if (await ConfirmAsync("Clear history?", "Forget recent media and their resume positions.", "Forget"))
+                await ChangeAsync(new { op = "forget" });
+        }));
+        var historyPanel = Card(new StackPanel { Spacing = 10, Children =
+        {
+            Heading("Recent media"), recentEmpty, recent, recentActions
+        } });
+        AddPage("Library", "\uE8F1", CinemaWorkspace(playlistPanel, historyPanel, 812, .92));
+        var trackPanel = Card(new StackPanel { Spacing = 10, Children =
+        {
+            trackChoice,
+            RustyUi.Toolbar(ActionButton("Find nearby", () => ChangeAsync(new { op = "nearby" })),
+                ActionButton("Reload", LoadCaptionsAsync), ActionButton("Unlink", () => ChangeAsync(new { op = "unlink" }))),
+            trackStatus, delay, RustyUi.Toolbar(ActionButton("Apply delay", async () =>
             {
-                Card(new StackPanel { Spacing = 10, Children =
-                {
-                    trackChoice,
-                    Strip(ActionButton("Find nearby", () => ChangeAsync(new { op = "nearby" })),
-                        ActionButton("Reload", LoadCaptionsAsync), ActionButton("Unlink", () => ChangeAsync(new { op = "unlink" }))),
-                    CinemaStrip(delay, ActionButton("Apply delay", async () =>
-                    {
-                        if (!double.IsFinite(delay.Value)) throw new InvalidOperationException("Enter a delay in milliseconds.");
-                        await ChangeAsync(new { op = "delay", ms = (long)delay.Value });
-                    }), ActionButton("−100 ms", () => DelayAsync(-100)), ActionButton("+100 ms", () => DelayAsync(100)),
-                        ActionButton("Reset", () => ChangeAsync(new { op = "delay", ms = 0 }))),
-                    outputName,
-                    CinemaStrip(ActionButton("Save timed SRT", async () =>
-                    {
-                        if (await OpenFolderAsync() is not string folder) return;
-                        var output = await CallAsync(new { op = "export", folder, name = outputName.Text });
-                        Notify($"Saved {output.GetProperty("path")}", InfoBarSeverity.Success);
-                    }), ActionButton("Edit & export", editor.Open, true)),
-                    trackStatus
-                } }),
-                Card(new StackPanel { Spacing = 8, Children =
-                {
-                    Heading("Jump to caption"),
-                    ActionButton("Current", () =>
-                    {
-                        if (timeline.Length == 0) return Task.CompletedTask;
-                        search.Text = "";
-                        var now = cinemaPlayer?.PlaybackSession.Position.TotalMilliseconds ?? 0;
-                        var index = Array.FindIndex(timeline, c => c.End > now);
-                        cues.SelectedIndex = index >= 0 ? index : timeline.Length - 1;
-                        cues.ScrollIntoView(cues.SelectedItem);
-                        return Task.CompletedTask;
-                    }), search, cues
-                } })
-            }
-        };
-        AddPage("Subtitles", "\uE7F0", new ScrollViewer { Content = captions },
+                if (!double.IsFinite(delay.Value)) throw new InvalidOperationException("Enter a delay in milliseconds.");
+                await ChangeAsync(new { op = "delay", ms = (long)delay.Value });
+            }), ActionButton("−100 ms", () => DelayAsync(-100)), ActionButton("+100 ms", () => DelayAsync(100)),
+                ActionButton("Reset", () => ChangeAsync(new { op = "delay", ms = 0 }))),
+            outputName,
+            RustyUi.Toolbar(ActionButton("Save timed SRT", async () =>
+            {
+                if (await OpenFolderAsync() is not string folder) return;
+                var output = await CallAsync(new { op = "export", folder, name = outputName.Text });
+                Notify($"Saved {output.GetProperty("path")}", InfoBarSeverity.Success);
+            }), ActionButton("Edit & export", editor.Open, true))
+        } });
+        var captionPanel = Card(new StackPanel { Spacing = 8, Children =
+        {
+            Row(Heading("Jump to caption"), new Grid(), ActionButton("Current", () =>
+            {
+                if (timeline.Length == 0) return Task.CompletedTask;
+                search.Text = "";
+                var now = cinemaPlayer?.PlaybackSession.Position.TotalMilliseconds ?? 0;
+                var index = Array.FindIndex(timeline, c => c.End > now);
+                cues.SelectedIndex = index >= 0 ? index : timeline.Length - 1;
+                cues.ScrollIntoView(cues.SelectedItem);
+                return Task.CompletedTask;
+            })), search, noCues, cuesNotFound, cues
+        } });
+        var captions = CinemaWorkspace(trackPanel, captionPanel, 796, .85);
+        captions.SizeChanged += (_, args) => cues.MaxHeight = Math.Clamp(args.NewSize.Height - 126, 200, 900);
+        AddPage("Subtitles", "\uE7F0", captions,
             commands: ActionButton("Attach tracks", () => PickAsync("attach"), true));
         AddPage("Edit & export", "\uE70F", editor.Page, commands: ActionButton("Load selected track", editor.Open));
-        var preferences = new StackPanel
+        var playback = Card(new StackPanel { Spacing = 10, Children =
         {
-            Spacing = 12, Children =
+            Heading("Playback"), remember, pair, skip, Heading("Local library"), libraryLocation,
+            Heading("Keyboard shortcuts"),
+            CinemaNote("Space: play or pause · Arrows: skip or change volume · M: mute · Home: start"),
+            CinemaNote("P: picture-in-picture · F or F11: fullscreen · Esc: return · C: captions · [ and ]: delay")
+        } });
+        var appearance = Card(new StackPanel { Spacing = 10, Children =
+        {
+            Heading("Subtitle appearance"), styleBackground,
+            RustyUi.Tiles(new FrameworkElement[] { fontSize, opacity, lift }, 155, 3), bold,
+            new Expander { Header = "Text color", Content = color, HorizontalAlignment = HorizontalAlignment.Stretch },
+            ActionButton("Use default appearance", () =>
             {
-                Card(new StackPanel { Spacing = 8, Children =
-                {
-                    Heading("Playback"), remember, pair, skip, Heading("Local library"), libraryLocation,
-                    Caption("Space: play or pause · Arrows: skip or change volume · M: mute · Home: start"),
-                    Caption("P: picture-in-picture · F or F11: fullscreen · Esc: return · C: captions · [ and ]: delay")
-                } }),
-                Card(new StackPanel { Spacing = 8, Children =
-                {
-                    Heading("Subtitle appearance"), styleBackground, CinemaStrip(fontSize, opacity, lift), bold,
-                    new Expander { Header = "Text color", Content = color },
-                    ActionButton("Use default appearance", () =>
-                    {
-                        fontSize.Value = 28;
-                        opacity.Value = 72;
-                        lift.Value = 7;
-                        bold.IsChecked = true;
-                        color.Color = Microsoft.UI.Colors.White;
-                        Style(styleSample, styleBackground);
-                        return Task.CompletedTask;
-                    })
-                } })
-            }
-        };
-        AddPage("Settings", "\uE713", new ScrollViewer { Content = preferences }, commands: ActionButton("Apply", async () =>
+                fontSize.Value = 28;
+                opacity.Value = 72;
+                lift.Value = 7;
+                bold.IsChecked = true;
+                color.Color = Microsoft.UI.Colors.White;
+                Style(styleSample, styleBackground);
+                return Task.CompletedTask;
+            })
+        } });
+        AddPage("Settings", "\uE713", CinemaWorkspace(playback, appearance, 806, .92), commands: ActionButton("Apply", async () =>
         {
             if (busy) return;
             if (new[] { skip, fontSize, opacity, lift }.Any(input => !double.IsFinite(input.Value)))

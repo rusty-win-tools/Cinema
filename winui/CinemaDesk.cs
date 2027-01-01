@@ -9,17 +9,9 @@ namespace RustyPreview;
 
 public sealed partial class MainWindow
 {
-    private static ScrollViewer CinemaStrip(params UIElement[] elements) => new()
-    {
-        Content = Strip(elements),
-        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-        HorizontalScrollMode = ScrollMode.Enabled,
-        VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
-    };
-
     private static NumberBox CinemaNumber(string label, double min, double max, double step = 1) => new()
     {
-        Header = label, Minimum = min, Maximum = max, SmallChange = step, Width = 164,
+        Header = label, Minimum = min, Maximum = max, SmallChange = step,
         SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact
     };
 
@@ -35,14 +27,15 @@ public sealed partial class MainWindow
 
     private (Grid Bar, Action Refresh) CinemaTimeline(Func<Task> checkpoint)
     {
-        var time = Caption("");
+        var time = RustyUi.Cell("", numeric: true, muted: true);
         time.VerticalAlignment = VerticalAlignment.Center;
         var seek = new Slider { Minimum = 0, Maximum = 1, StepFrequency = 100, IsThumbToolTipEnabled = false };
         AutomationProperties.SetName(seek, "Playback position in milliseconds");
         var volume = new Slider { Minimum = 0, Maximum = 100, StepFrequency = 1, Width = 106 };
         AutomationProperties.SetName(volume, "Playback volume");
         var sound = new Button { Content = "Mute", MinWidth = 78 };
-        var bar = Row(time, seek, Strip(sound, volume));
+        ToolTipService.SetToolTip(sound, "Mute or restore sound (M)");
+        var bar = Row(time, seek, RustyUi.Toolbar(sound, volume));
         var pending = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
         Windows.Media.Playback.MediaPlayer? target = null;
         bool refreshing = false;
@@ -203,8 +196,10 @@ public sealed partial class MainWindow
 
     private (FrameworkElement Page, Func<Task> Open, Func<bool> Dirty, Func<bool> Busy) CaptionWorkshop()
     {
-        var instructions = Caption("Choose Edit & export on Subtitles. Corrections stay here until you save a new SRT.");
-        instructions.TextWrapping = TextWrapping.Wrap;
+        var empty = RustyUi.Empty("\uE70F", "No track loaded",
+            "Choose a track under Subtitles and select Load selected track to edit a copy.");
+        var instructions = CinemaNote("");
+        instructions.IsTextSelectionEnabled = true;
         var item = CinemaNumber("Cue number", 1, 1);
         var from = CinemaNumber("Start (ms)", 0, 3_599_999_999, 100);
         var to = CinemaNumber("End (ms)", 0, 3_599_999_999, 100);
@@ -215,7 +210,8 @@ public sealed partial class MainWindow
         };
         var filename = new TextBox { Header = "New SRT name", MaxLength = 240 };
         var detail = new StackPanel { Spacing = 10, Visibility = Visibility.Collapsed };
-        var state = Caption("");
+        var state = CinemaNote("");
+        var positionLabel = Heading("");
         CinemaCue[] rows = [];
         int selected = 0, delay = 0;
         bool loading = false, dirty = false, busy = false;
@@ -241,6 +237,7 @@ public sealed partial class MainWindow
         {
             loading = true;
             selected = Math.Clamp(target, 0, rows.Length - 1);
+            positionLabel.Text = $"Cue {selected + 1:N0} of {rows.Length:N0}";
             item.Value = selected + 1;
             from.Value = rows[selected].Start;
             to.Value = rows[selected].End;
@@ -295,11 +292,12 @@ public sealed partial class MainWindow
                 instructions.Text = $"{source}\n{rows.Length} cues · {draft.GetProperty("skipped")} invalid blocks skipped. Export applies {delay:+#;-#;0} ms to these original times.";
                 state.Text = "Edits affect only the exported copy.";
                 detail.Visibility = Visibility.Visible;
+                empty.Visibility = Visibility.Collapsed;
                 GoTo(4);
             }
             finally { loading = busy = false; }
         }
-        var page = new ScrollViewer { Content = Card(new StackPanel { Spacing = 12, Children = { instructions, detail } }) };
+        var page = new ScrollViewer { Content = new StackPanel { Children = { empty, detail } } };
         var save = ActionButton("Save new SRT", async () =>
         {
             if (busy || rows.Length == 0) return;
@@ -315,12 +313,16 @@ public sealed partial class MainWindow
             }
             finally { busy = false; page.IsEnabled = true; }
         }, true);
-        detail.Children.Add(CinemaStrip(item, ActionButton("Previous", () => Step(-1)), ActionButton("Next", () => Step(1))));
-        detail.Children.Add(CinemaStrip(from, to));
-        detail.Children.Add(text);
-        detail.Children.Add(filename);
-        detail.Children.Add(save);
-        detail.Children.Add(state);
+        var edit = Card(new StackPanel { Spacing = 10, Children =
+        {
+            RustyUi.Toolbar(positionLabel, ActionButton("Previous", () => Step(-1)), ActionButton("Next", () => Step(1))),
+            RustyUi.Tiles(new FrameworkElement[] { item, from, to }, 142, 3), text
+        } });
+        var export = Card(new StackPanel { Spacing = 10, Children =
+        {
+            Heading("Export copy"), instructions, filename, save, state
+        } });
+        detail.Children.Add(RustyUi.Pair(edit, export, 745, 1.5));
         AutomationProperties.SetName(page, "Correct a copy of the selected subtitle track");
         return (page, OpenAsync, () => dirty, () => busy);
     }
