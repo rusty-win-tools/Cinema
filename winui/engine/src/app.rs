@@ -53,7 +53,7 @@ impl Engine {
                 .write(true)
                 .open(dir.join("cinema.lock"))?;
             lock.try_lock()
-                .context("The Cinema library is open in another preview window. Use that window or close it first.")?;
+                .context("The Cinema library is open in another Cinema window. Use that window or close it first.")?;
             self.lock = Some(lock);
         }
         let file = dir.join("library.json");
@@ -73,9 +73,8 @@ impl Engine {
                     data
                 }
                 Err(error) => {
-                    return Err(error.context(
-                        "Cannot read the Cinema preview library. Its contents were not changed",
-                    ));
+                    return Err(error
+                        .context("Cannot read the Cinema library. Its contents were not changed"));
                 }
             },
         };
